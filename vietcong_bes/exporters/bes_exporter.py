@@ -719,12 +719,23 @@ class BESExporter:
             # We need to transpose to get the correct layout for BES
             bes_matrix = [[obj.matrix_local[col][row] for col in range(4)] for row in range(4)]
 
-        node.transform = BESTransform(
-            translation=tuple(obj.location),
-            rotation=tuple(obj.rotation_euler),
-            scale=tuple(obj.scale),
-            matrix=bes_matrix,
-        )
+        if (
+            'bes_original_matrix' in obj and
+            'bes_original_translation' in obj and
+            'bes_original_rotation' in obj and
+            'bes_original_scale' in obj
+        ):
+            try:
+                node.transform = BESTransform(
+                    translation=tuple(obj['bes_original_translation']),
+                    rotation=tuple(obj['bes_original_rotation']),
+                    scale=tuple(obj['bes_original_scale']),
+                    matrix=json.loads(obj['bes_original_matrix']),
+                )
+            except (json.JSONDecodeError, ValueError):
+                node.transform = self._convert_transform(obj)
+        else:
+            node.transform = self._convert_transform(obj)
 
         # Convert mesh data - one mesh per material
         if obj.type == 'MESH' and obj.data:
@@ -765,6 +776,10 @@ class BESExporter:
                 )
             except (json.JSONDecodeError, KeyError, ValueError):
                 pass  # Skip if collision data is corrupted
+
+        # Restore original BES bounding box
+        if 'bes_bbox' in obj:
+            node.bbox = tuple(obj['bes_bbox'])
 
         # Convert children (sorted by import order for consistency)
         sorted_children = sorted(obj.children, key=lambda c: c.get('bes_import_order', float('inf')))
@@ -915,19 +930,8 @@ class BESExporter:
         return result
 
     def _convert_meshes(self, obj: bpy.types.Object) -> List[BESMesh]:
-        """Convert Blender mesh to multiple BES meshes (one per material).
+        """Convert Blender mesh to multiple BES meshes, preserving all UV channels."""
 
-        BES format requires separate MESH chunks for each material.
-        Blender stores UVs per-loop (per triangle corner), but BES format
-        stores UVs per-vertex. When a vertex is shared by triangles with
-        different UVs, we must duplicate the vertex.
-
-        Args:
-            obj: Blender mesh object
-
-        Returns:
-            List of BES meshes (one per material used)
-        """
         # Get evaluated mesh (with modifiers applied)
         depsgraph = self.context.evaluated_depsgraph_get()
         eval_obj = obj.evaluated_get(depsgraph)
@@ -944,8 +948,8 @@ class BESExporter:
         bm.to_mesh(mesh_data)
         bm.free()
 
-        # Get UV layer
-        uv_layer = mesh_data.uv_layers.active
+        # Get ALL UV layers, not just the active one
+        uv_layers = list(mesh_data.uv_layers)
 
         # Calculate loop triangles
         mesh_data.calc_loop_triangles()
@@ -960,22 +964,32 @@ class BESExporter:
 
         # Create one BESMesh per material
         result = []
+
         for blender_mat_idx in sorted(tris_by_material.keys()):
             tris = tris_by_material[blender_mat_idx]
 
             # Get BES material index
             bes_mat_index = NO_MATERIAL
-            if blender_mat_idx < len(mesh_data.materials) and mesh_data.materials[blender_mat_idx]:
+
+            if (
+                blender_mat_idx < len(mesh_data.materials)
+                and mesh_data.materials[blender_mat_idx]
+            ):
                 mat = mesh_data.materials[blender_mat_idx]
-                # Look up by object first, then by name (handle object identity issues)
+
                 bes_mat_index = self._material_indices.get(mat, None)
+
                 if bes_mat_index is None:
-                    # Fallback: look up by name
-                    bes_mat_index = self._material_indices_by_name.get(mat.name, NO_MATERIAL)
+                    bes_mat_index = self._material_indices_by_name.get(
+                        mat.name,
+                        NO_MATERIAL
+                    )
 
             bes_mesh = BESMesh(material_index=bes_mat_index)
 
-            # Map: (original_vert_idx, uv_tuple) -> new_vert_idx for this mesh
+            # IMPORTANT:
+            # BES stores UVs per vertex, while Blender stores them per loop.
+            # Therefore the key must contain ALL UV channels.
             vertex_map: Dict[tuple, int] = {}
 
             for tri in tris:
@@ -984,49 +998,67 @@ class BESExporter:
                 for i, orig_vert_idx in enumerate(tri.vertices):
                     loop_idx = tri.loops[i]
 
-                    # Get vertex data (raw coordinates)
                     vert = mesh_data.vertices[orig_vert_idx]
+
+                    # Raw coordinates
                     pos = tuple(vert.co)
                     normal = tuple(vert.normal)
 
-                    # Get UV (or empty if no UV layer)
-                    if uv_layer:
-                        uv = uv_layer.data[loop_idx].uv
-                        bes_uv = blender_to_bes_uv(tuple(uv))
-                        # Round UV for comparison (avoid floating point issues)
-                        uv_key = (round(bes_uv[0], 6), round(bes_uv[1], 6))
-                        uvs_list = [bes_uv]
-                    else:
-                        # No UV layer means no UVs in original mesh - preserve this
-                        uv_key = None
-                        uvs_list = []
+                    # Export every UV layer
+                    uvs_list = []
+                    uv_key_parts = []
 
-                    vertex_key = (orig_vert_idx, uv_key)
+                    for uv_layer in uv_layers:
+                        blender_uv = tuple(uv_layer.data[loop_idx].uv)
+                        bes_uv = blender_to_bes_uv(blender_uv)
+
+                        uvs_list.append(bes_uv)
+
+                        uv_key_parts.append((
+                            round(bes_uv[0], 6),
+                            round(bes_uv[1], 6)
+                        ))
+
+                    # No UV layers
+                    if not uv_layers:
+                        uv_key = None
+                    else:
+                        uv_key = tuple(uv_key_parts)
+
+                    vertex_key = (
+                        orig_vert_idx,
+                        uv_key
+                    )
 
                     if vertex_key in vertex_map:
                         new_vert_idx = vertex_map[vertex_key]
+
                     else:
                         new_vert_idx = len(bes_mesh.vertices)
+
                         bes_vert = BESVertex(
                             position=pos,
                             normal=normal,
                             uvs=uvs_list,
                         )
+
                         bes_mesh.vertices.append(bes_vert)
                         vertex_map[vertex_key] = new_vert_idx
 
                     face_indices.append(new_vert_idx)
 
-                bes_mesh.faces.append(BESFace(
-                    a=face_indices[0],
-                    b=face_indices[1],
-                    c=face_indices[2],
-                ))
+                bes_mesh.faces.append(
+                    BESFace(
+                        a=face_indices[0],
+                        b=face_indices[1],
+                        c=face_indices[2],
+                    )
+                )
 
             if bes_mesh.vertices and bes_mesh.faces:
                 result.append(bes_mesh)
 
-        # Clean up
+        # Clean up evaluated mesh
         eval_obj.to_mesh_clear()
 
         return result
@@ -1089,6 +1121,7 @@ class BESExporter:
             'bes_vertex_flags',
             # Skeleton related
             'bes_skeleton_name',
+            'bes_bbox',
         }
 
         lines = []

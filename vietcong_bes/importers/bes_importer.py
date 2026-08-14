@@ -798,8 +798,7 @@ class BESImporter:
             if parent_obj:
                 obj.parent = parent_obj
 
-            # Apply transform (BES stores LOCAL coordinates relative to parent)
-            # Use safe version to protect against zero scale (v0005 skeletal models)
+            # Apply transform
             if bes_node.transform:
                 self._apply_transform_safe(obj, bes_node.transform)
 
@@ -847,6 +846,17 @@ class BESImporter:
             obj['bes_object_type'] = obj_type
             obj['bes_original_prefix'] = prefix
             obj['bes_source_file'] = os.path.splitext(os.path.basename(self.bes_file.filepath or ''))[0]
+
+            # Preserve original BES bounding box for roundtrip export
+            if bes_node.bbox:
+                obj['bes_bbox'] = list(bes_node.bbox)
+
+            # Preserve original BES transform for roundtrip export
+            if bes_node.transform:
+                obj['bes_original_matrix'] = json.dumps(bes_node.transform.matrix)
+                obj['bes_original_translation'] = list(bes_node.transform.translation)
+                obj['bes_original_rotation'] = list(bes_node.transform.rotation)
+                obj['bes_original_scale'] = list(bes_node.transform.scale)
 
             # Store import order for roundtrip export
             obj['bes_import_order'] = self._object_order
@@ -923,30 +933,61 @@ class BESImporter:
         return obj
 
     def _create_mesh_object(self, bes_node: BESNode) -> bpy.types.Object:
-        """Create Blender mesh object from BES node.
+        """Create Blender mesh object from BES node, preserving all UV channels."""
 
-        Args:
-            bes_node: BES node with mesh data
-
-        Returns:
-            Created Blender mesh object
-        """
         # Create mesh data
         mesh = bpy.data.meshes.new(bes_node.get_visible_name())
 
         # Combine all meshes in node
         all_verts = []
         all_faces = []
-        all_uvs = []
         face_materials = []
         vert_offset = 0
-        has_original_uvs = False  # Track if any mesh actually has UV data
+
+        # UV data stored per channel:
+        # all_uv_channels[0] = UV0 for every vertex
+        # all_uv_channels[1] = UV1 for every vertex
+        # etc.
+        all_uv_channels = []
+        max_uv_channels = 0
+
+        # First determine maximum number of UV channels used by this BES node
+        for bes_mesh in bes_node.meshes:
+            for vert in bes_mesh.vertices:
+                if isinstance(vert, BESBoneVertex):
+                    uv_count = 1
+                elif hasattr(vert, 'uvs'):
+                    uv_count = len(vert.uvs)
+                else:
+                    uv_count = 0
+
+                max_uv_channels = max(max_uv_channels, uv_count)
+
+        # Prepare UV channel arrays
+        for _ in range(max_uv_channels):
+            all_uv_channels.append([])
 
         for bes_mesh in bes_node.meshes:
-            # Add vertices - use raw coordinates (no conversion needed)
-            # The old Blender plugin also used raw coords without conversion
+            # Add vertices - use raw coordinates
             for vert in bes_mesh.vertices:
                 all_verts.append(vert.position)
+
+                # Get all UVs belonging to this vertex
+                if isinstance(vert, BESBoneVertex):
+                    vertex_uvs = [vert.uv]
+                elif hasattr(vert, 'uvs'):
+                    vertex_uvs = vert.uvs
+                else:
+                    vertex_uvs = []
+
+                # Store UV for every channel
+                for channel_idx in range(max_uv_channels):
+                    if channel_idx < len(vertex_uvs):
+                        uv = bes_to_blender_uv(vertex_uvs[channel_idx])
+                    else:
+                        uv = (0.0, 0.0)
+
+                    all_uv_channels[channel_idx].append(uv)
 
             # Add faces with offset
             for face in bes_mesh.faces:
@@ -957,36 +998,29 @@ class BESImporter:
                 ))
                 face_materials.append(bes_mesh.material_index)
 
-            # Store UV data - handle both BESVertex (.uvs) and BESBoneVertex (.uv)
-            if bes_mesh.vertices:
-                for vert in bes_mesh.vertices:
-                    if isinstance(vert, BESBoneVertex):
-                        # BESBoneVertex has single .uv tuple
-                        all_uvs.append(bes_to_blender_uv(vert.uv))
-                        has_original_uvs = True
-                    elif hasattr(vert, 'uvs') and vert.uvs:
-                        # BESVertex has .uvs list
-                        all_uvs.append(bes_to_blender_uv(vert.uvs[0]))
-                        has_original_uvs = True
-                    else:
-                        all_uvs.append((0.0, 0.0))
-
             vert_offset += len(bes_mesh.vertices)
 
         # Build mesh
         mesh.from_pydata(all_verts, [], all_faces)
 
-        # Create UV layer only if original mesh had UV data
-        if has_original_uvs and all_uvs:
-            uv_layer = mesh.uv_layers.new(name='UVMap')
+        # Create all original UV layers
+        for channel_idx, channel_uvs in enumerate(all_uv_channels):
+            if not channel_uvs:
+                continue
+
+            layer_name = 'UVMap' if channel_idx == 0 else f'UVMap_{channel_idx + 1}'
+            uv_layer = mesh.uv_layers.new(name=layer_name)
+
             for poly in mesh.polygons:
                 for loop_idx in poly.loop_indices:
                     vert_idx = mesh.loops[loop_idx].vertex_index
-                    if vert_idx < len(all_uvs):
-                        uv_layer.data[loop_idx].uv = all_uvs[vert_idx]
+
+                    if vert_idx < len(channel_uvs):
+                        uv_layer.data[loop_idx].uv = channel_uvs[vert_idx]
 
         # Assign materials
         unique_mat_indices = list(set(face_materials))
+
         for mat_idx in unique_mat_indices:
             if mat_idx in self._materials:
                 mesh.materials.append(self._materials[mat_idx])

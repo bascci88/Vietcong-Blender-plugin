@@ -443,16 +443,33 @@ class ChunkParser:
 
         mesh.flags = flags
 
-        # Detect skeletal vertices by VERTEX SIZE
-        # Skeletal: extra bytes = weights(4*N) + bone_indices(4)
-        # So: extra_bytes = 4*N + 4, meaning N = (extra_bytes - 4) / 4
-        extra_bytes = vertex_size - 32
-        if extra_bytes >= 8 and (extra_bytes - 4) % 4 == 0:
-            num_weights = (extra_bytes - 4) // 4
-            if 1 <= num_weights <= 4:
-                # Skeletal vertex format detected
-                self._parse_skeletal_vertices(mesh, vertex_count, flags, num_weights)
-                return
+        # Determine texture coordinate count from D3DFVF flags first.
+        tex_count = (flags & D3DFVF.TEXCOUNT_MASK) >> D3DFVF.TEXCOUNT_SHIFT
+
+        # Standard vertex size:
+        # Position (12) + Normal (12) + UVs (8 * tex_count)
+        expected_standard_size = VERTEX_BASE_SIZE + (VERTEX_UV_SIZE * tex_count)
+
+        # If size matches a normal vertex with the UV count declared in flags,
+        # it MUST be parsed as a standard vertex.
+        if vertex_size == expected_standard_size:
+            pass
+        else:
+            # Only try skeletal detection if it cannot be explained
+            # by the standard vertex format.
+            extra_bytes = vertex_size - 32
+
+            if extra_bytes >= 8 and (extra_bytes - 4) % 4 == 0:
+                num_weights = (extra_bytes - 4) // 4
+
+                if 1 <= num_weights <= 4:
+                    self._parse_skeletal_vertices(
+                        mesh,
+                        vertex_count,
+                        flags,
+                        num_weights
+                    )
+                    return
 
         # Standard vertex format
         # Calculate texture coordinate count from flags
